@@ -1,0 +1,154 @@
+name: AI Code Review
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened]
+  workflow_dispatch:
+
+jobs:
+  code-review:
+    name: Automated Code Review
+    runs-on: ubuntu-latest
+    
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v3
+        with:
+          fetch-depth: 0
+      
+      - name: Set up Python
+        uses: actions/setup-python@v4
+        with:
+          python-version: '3.9'
+          cache: 'pip'
+      
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+      
+      - name: Run Code Analysis
+        id: analysis
+        run: |
+          python -m src.analyzer.main project sample-java-project \
+            --output analysis-results.json \
+            --max-violations 50
+        continue-on-error: true
+      
+      - name: Upload Analysis Results
+        uses: actions/upload-artifact@v3
+        if: always()
+        with:
+          name: code-review-report
+          path: analysis-results.json
+      
+      - name: Generate PR Comment
+        if: github.event_name == 'pull_request'
+        uses: actions/github-script@v6
+        with:
+          script: |
+            const fs = require('fs');
+            
+            let results;
+            try {
+              results = JSON.parse(fs.readFileSync('analysis-results.json', 'utf8'));
+            } catch (e) {
+              console.log('No results file found');
+              return;
+            }
+            
+            const summary = results.summary;
+            const shouldBlock = results.should_block;
+            
+            let comment = '## 🤖 AI Code Review Results\n\n';
+            
+            // Summary
+            comment += '### 📊 Summary\n\n';
+            comment += `- **Total Violations**: ${results.total_violations}\n`;
+            comment += `- 🔴 **Critical**: ${summary.critical}\n`;
+            comment += `- 🟡 **High**: ${summary.high}\n`;
+            comment += `- 🔵 **Medium**: ${summary.medium}\n`;
+            comment += `- ⚪ **Low**: ${summary.low}\n\n`;
+            
+            // Status
+            if (shouldBlock) {
+              comment += '### ❌ PR Cannot Be Merged\n\n';
+              comment += `Found ${results.blocking_violations} blocking violations that must be fixed.\n\n`;
+            } else {
+              comment += '### ✅ PR Approved\n\n';
+              comment += 'No blocking violations found. Code meets quality standards!\n\n';
+            }
+            
+            // Top violations
+            if (results.total_violations > 0) {
+              comment += '### 🔍 Top Violations\n\n';
+              
+              for (const severity of ['CRITICAL', 'HIGH']) {
+                const violations = results.violations[severity];
+                if (violations && violations.length > 0) {
+                  comment += `#### ${severity}\n\n`;
+                  
+                  const topViolations = violations.slice(0, 5);
+                  for (const v of topViolations) {
+                    comment += `- **[${v.rule_id}]** ${v.message}\n`;
+                    comment += `  - File: \`${v.file}:${v.line}\`\n`;
+                    if (v.suggestion) {
+                      comment += `  - 💡 ${v.suggestion}\n`;
+                    }
+                    comment += '\n';
+                  }
+                  
+                  if (violations.length > 5) {
+                    comment += `_... and ${violations.length - 5} more ${severity} violations_\n\n`;
+                  }
+                }
+              }
+            }
+            
+            comment += '\n---\n';
+            comment += '_Powered by IBM Bob AI Code Review System_\n';
+            
+            // Post comment
+            github.rest.issues.createComment({
+              issue_number: context.issue.number,
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              body: comment
+            });
+      
+      - name: Set PR Status
+        if: github.event_name == 'pull_request'
+        uses: actions/github-script@v6
+        with:
+          script: |
+            const fs = require('fs');
+            
+            let results;
+            try {
+              results = JSON.parse(fs.readFileSync('analysis-results.json', 'utf8'));
+            } catch (e) {
+              console.log('No results file found');
+              return;
+            }
+            
+            const state = results.should_block ? 'failure' : 'success';
+            const description = results.should_block 
+              ? `${results.blocking_violations} blocking violations found`
+              : 'No blocking violations';
+            
+            github.rest.repos.createCommitStatus({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              sha: context.sha,
+              state: state,
+              description: description,
+              context: 'AI Code Review'
+            });
+      
+      - name: Fail if blocking violations
+        if: steps.analysis.outcome == 'failure'
+        run: |
+          echo "::error::Code review found blocking violations"
+          exit 1
+
+# Made with Bob
